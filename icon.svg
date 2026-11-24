@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <!-- 一个工作文件夹 + 红色删除标记：表示「把工作连同目录、会话和登记一起删掉」 -->
+  <path d="M6.6 12.4a2.6 2.6 0 0 1 2.6-2.6h6.1l2.5 2.9h9a2.6 2.6 0 0 1 2.6 2.6v12.5a2.6 2.6 0 0 1-2.6 2.6H9.2a2.6 2.6 0 0 1-2.6-2.6V12.4z" fill="#3a6ea5"/>
+  <path d="M6.6 17.4h18.8v10.4a2.6 2.6 0 0 1-2.6 2.6H9.2a2.6 2.6 0 0 1-2.6-2.6V17.4z" fill="#4d84c0"/>
+  <path d="M13.4 21.6h6.6" fill="none" stroke="#e8f0fa" stroke-width="1.7" stroke-linecap="round"/>
+  <path d="M13.4 25.4h4.4" fill="none" stroke="#e8f0fa" stroke-width="1.7" stroke-linecap="round"/>
+  <circle cx="25.9" cy="12.6" r="6.2" fill="#e8543f"/>
+  <path d="M24 10.7l3.8 3.8M27.8 10.7L24 14.5" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+</svg>

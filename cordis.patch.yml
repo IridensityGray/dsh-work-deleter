@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-work-deleter
+      name: '@iridensity_gray/dsh-work-deleter'

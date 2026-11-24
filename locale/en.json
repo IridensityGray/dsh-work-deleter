@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Workspace deleter and restorer",
+    "description": "Adds a button to the sidebar footer, right of Migrate; the panel switches between Delete and Restore. Delete: tick one or more workspaces (select all is supported), review the working directories, session directories and workspace.json registrations, then type the confirmation word (a workspace title for one, 删除 for several). Workspaces refused by a safety guard or an active scheduled task are listed and skipped without affecting the rest. Every workspace is backed up first to ~/.dsh/storages/work-deleter/backup-<stamp>/ with its complete directory tree, session logs and the workspace.json of that moment. Restore: pick a backup, optionally restore to another path; missing files are written, existing ones are kept unless Allow overwrite is ticked, and the directory structure, sessions and registration all come back. Restore only writes, never deletes. Restart DSH after deleting or restoring so the sidebar catches up.",
+    "detail": "docs/DETAIL.md"
+  }
+}
