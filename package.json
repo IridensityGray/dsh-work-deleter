@@ -1,66 +1,56 @@
 {
-  "name": "@iridensity_gray/dsh-work-deleter",
-  "version": "1.3.1",
-  "description": "Backup-first workspace deletion for DSH: deletes the working directory, session logs and registration only after a full backup, and restores it later.",
-  "type": "module",
-  "main": "index.js",
-  "exports": {
-    ".": "./index.js",
-    "./client": "./client.js",
-    "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
-  },
-  "files": [
-    "index.js",
-    "client.js",
-    "cleanup.ps1",
-    "cordis.patch.yml",
-    "locale/*.json",
-    "icon.svg",
-    "docs/DETAIL.md",
-    "docs/DETAIL.zh.md",
-    "docs/preview.svg",
-    "README.md",
-    "README.zh.md",
-    "LICENSE"
-  ],
-  "keywords": [
-    "dsh",
-    "deepseek-harness",
-    "dsh-plugin",
-    "plugin",
-    "workspace",
-    "delete",
-    "backup",
-    "restore"
-  ],
-  "author": "BDJC",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/IridensityGray/dsh-work-deleter.git"
-  },
-  "homepage": "https://github.com/IridensityGray/dsh-work-deleter#readme",
-  "bugs": {
-    "url": "https://github.com/IridensityGray/dsh-work-deleter/issues"
-  },
-  "engines": {
-    "dsh": ">=0.2.2-rc.5"
-  },
-  "publishConfig": {
-    "access": "public"
-  },
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "immediately": true,
-      "inject": [
-        "@deepseek-ai/dsh-client-ui-layout",
-        "@deepseek-ai/dsh-client-ui-sidebar"
-      ]
-    }
-  }
+    "name":  "@iridensity_gray/dsh-work-deleter",
+    "version":  "1.5.0",
+    "type":  "module",
+    "description":  "Deletes a DSH workspace together with its working directory, session logs and workspace.json registration.",
+    "exports":  {
+                    ".":  "./index.js",
+                    "./client":  "./client.js",
+                    "./locale/*.json":  "./locale/*.json",
+                    "./icon":  "./icon.svg"
+                },
+    "files":  [
+                  "index.js",
+                  "client.js",
+                  "cleanup.ps1",
+                  "cordis.patch.yml",
+                  "locale/*.json",
+                  "docs",
+                  "icon.svg"
+              ],
+    "dsh":  {
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           },
+                "client":  {
+                               "platform":  "web",
+                               "immediately":  true,
+                               "inject":  [
+                                              "@deepseek-ai/dsh-client-ui-layout",
+                                              "@deepseek-ai/dsh-client-ui-sidebar"
+                                          ]
+                           }
+            },
+    "private":  false,
+    "license":  "MIT",
+    "repository":  {
+                       "type":  "git",
+                       "url":  "git+https://github.com/IridensityGray/dsh-work-deleter.git"
+                   },
+    "bugs":  {
+                 "url":  "https://github.com/IridensityGray/dsh-work-deleter/issues"
+             },
+    "homepage":  "https://github.com/IridensityGray/dsh-work-deleter",
+    "keywords":  [
+                     "deepseek-harness",
+                     "dsh-plugin",
+                     "workspace",
+                     "backup"
+                 ],
+    "engines":  {
+                    "node":  "\u003e=20"
+                },
+    "publishConfig":  {
+                          "access":  "public"
+                      }
 }

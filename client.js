@@ -12,7 +12,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: '@iridensity_gray/dsh-work-deleter',
+  id: '@local/dsh-work-deleter',
   factory (require) {
     const React = require('react')
     const h = React.createElement
@@ -27,23 +27,32 @@ window.__ModuleLoader__.load({
     let state = {
       open: false,
       mode: 'delete',      // delete | restore
+      scope: 'workspace',  // workspace | session —— 删除/恢复的对象级别
       step: 'pick',        // pick | confirm | done
       busy: '',
       error: '',
-      // 删除
+      // 删除（工作区级）
       list: null,
       selected: {},        // id -> true，多选
       plans: [],           // previewMany 结果
       typed: '',           // 用户手打的确认词
       result: null,        // removeMany 结果
       showAll: false,
-      // 恢复
+      // 删除（会话级）
+      sessionList: null,   // listSessions 结果
+      selectedSessions: {},
+      sessionResult: null,
+      showGrouped: false,  // 是否也显示已归组会话
+      // 恢复（工作区级）
       backups: null,       // listBackups 结果
       selectedBackups: {},
       restorePlans: [],
       targetPath: '',      // 留空 = 用备份记录的原路径
       merge: false,        // 目标已存在时是否合并覆盖
-      restoreResult: null
+      restoreResult: null,
+      // 恢复（会话级）
+      sessionBackups: null,
+      selectedSessionBackups: {}
     }
 
     function getState () { return state }
@@ -60,19 +69,35 @@ window.__ModuleLoader__.load({
 
     function reset () {
       setState({
-        open: false, mode: 'delete', step: 'pick', busy: '', error: '', selected: {},
+        open: false, mode: 'delete', scope: 'workspace', step: 'pick', busy: '', error: '', selected: {},
         plans: [], typed: '', result: null,
-        backups: null, selectedBackups: {}, restorePlans: [], targetPath: '', merge: false, restoreResult: null
+        sessionList: null, selectedSessions: {}, sessionResult: null,
+        backups: null, selectedBackups: {}, restorePlans: [], targetPath: '', merge: false, restoreResult: null,
+        sessionBackups: null, selectedSessionBackups: {}
       })
     }
 
-    /** 切模式时把两种流程的状态都清干净，避免串味。 */
-    function switchMode (mode) {
+    /** 切模式/切对象级别时把各流程的状态清干净，避免串味。 */
+    function switchMode (mode, scope) {
       setState({
-        mode, step: 'pick', busy: '', error: '', typed: '',
+        mode, scope: scope || 'workspace', step: 'pick', busy: '', error: '', typed: '',
         selected: {}, plans: [], result: null,
-        selectedBackups: {}, restorePlans: [], targetPath: '', merge: false, restoreResult: null
+        sessionList: null, selectedSessions: {}, sessionResult: null,
+        selectedBackups: {}, restorePlans: [], targetPath: '', merge: false, restoreResult: null,
+        sessionBackups: null, selectedSessionBackups: {}
       })
+    }
+
+    /** 当前选中的会话 id 列表。 */
+    function selectedSessionIds (s) {
+      const list = (s.sessionList && s.sessionList.sessions) || []
+      return list.filter((x) => s.selectedSessions[x.sessionId]).map((x) => x.sessionId)
+    }
+
+    /** 当前选中的会话备份 id 列表。 */
+    function selectedSessionBackupIds (s) {
+      const list = (s.sessionBackups && s.sessionBackups.backups) || []
+      return list.filter((b) => s.selectedSessionBackups[b.id]).map((b) => b.id)
     }
 
     /** 当前选中的 id 列表（保持列表顺序，便于阅读）。 */
@@ -112,6 +137,16 @@ window.__ModuleLoader__.load({
     function visibleRows (s) {
       const list = (s.list && s.list.workspaces) || []
       return list.filter((w) => s.showAll || w.dirExists || w.sessionCount > 0)
+    }
+
+    /**
+     * 会话列表默认只显示「未分组」的（侧边栏里那些没挂到工作区下的），
+     * 因为已归组的会话在侧边栏能看到、也在工作区删除里覆盖了。
+     * 勾选「显示已归组」后显示全部。
+     */
+    function visibleSessions (s) {
+      const list = (s.sessionList && s.sessionList.sessions) || []
+      return s.showGrouped ? list : list.filter((x) => x.ungrouped)
     }
 
     // ---------------------------------------------------------------------
@@ -285,8 +320,7 @@ window.__ModuleLoader__.load({
 .dswd-lb{font-weight:600;font-size:12px;color:var(--dsw-alias-label-secondary,#5f6672);
   margin:0 0 6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .dswd-sec{margin-bottom:16px}
-.dswd-list{border:1px solid var(--dsw-alias-border-l2,#e5e7ea);border-radius:10px;overflow:hidden;
-  max-height:250px;overflow-y:auto}
+.dswd-list{border:1px solid var(--dsw-alias-border-l2,#e5e7ea);border-radius:10px;overflow:hidden}
 .dswd-opt{display:flex;align-items:flex-start;gap:9px;padding:8px 10px;cursor:pointer;border-bottom:1px solid var(--dsw-alias-border-l1,#f0f1f3)}
 .dswd-opt:last-child{border-bottom:0}
 .dswd-opt:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.04))}
@@ -634,15 +668,107 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // ---- 会话级：加载 / 选择 / 删除 -------------------------------------
+
+      async function loadSessions () {
+        setState({ busy: 'sessions', error: '' })
+        try {
+          const data = await callTool('listSessions', {})
+          const alive = new Set((data.sessions || []).map((x) => x.sessionId))
+          setState((prev) => ({
+            busy: '',
+            sessionList: data,
+            selectedSessions: Object.fromEntries(
+              Object.entries(prev.selectedSessions || {}).filter(([id]) => alive.has(id))
+            )
+          }))
+        } catch (error) {
+          const msg = String(error && error.message ? error.message : error)
+          setState({
+            busy: '',
+            error: /未知操作|unknown/i.test(msg)
+              ? '会话功能需要重启一次 DSH 才能使用（Host 侧接口是新加的）。'
+              : msg
+          })
+        }
+      }
+
+      async function loadSessionBackups () {
+        setState({ busy: 'sbackups', error: '' })
+        try {
+          const data = await callTool('listSessionBackups', {})
+          setState({ busy: '', sessionBackups: data })
+        } catch (error) {
+          setState({ busy: '', error: String(error && error.message ? error.message : error) })
+        }
+      }
+
+      function toggleSession (id) {
+        setState((prev) => {
+          const next = { ...prev.selectedSessions }
+          if (next[id]) delete next[id]
+          else next[id] = true
+          return { selectedSessions: next }
+        })
+      }
+
+      function selectAllSessions (on) {
+        setState((prev) => {
+          const rows = visibleSessions(prev)
+          const next = {}
+          if (on) for (const x of rows) next[x.sessionId] = true
+          return { selectedSessions: next }
+        })
+      }
+
+      async function runRemoveSessions () {
+        const ids = selectedSessionIds(s)
+        if (!ids.length) return
+        setState({ busy: 'removeSessions', error: '' })
+        try {
+          const result = await callTool('removeSessions', { sessionIds: ids, confirm: true })
+          setState({ busy: '', step: 'done', sessionResult: result })
+          void loadSessions()
+        } catch (error) {
+          setState({ busy: '', error: String(error && error.message ? error.message : error) })
+        }
+      }
+
+      async function runRestoreSessionBackups () {
+        const ids = selectedSessionBackupIds(s)
+        if (!ids.length) return
+        setState({ busy: 'restoreSessions', error: '' })
+        try {
+          const result = await callTool('restoreSessionBackups', {
+            backupIds: ids,
+            merge: s.merge,
+            confirm: true
+          })
+          setState({ busy: '', step: 'done', restoreResult: result })
+          void loadSessionBackups()
+        } catch (error) {
+          setState({ busy: '', error: String(error && error.message ? error.message : error) })
+        }
+      }
+
       React.useEffect(() => {
-        if (!s.open || s.busy) return
+        // 注意：这里绝不能把 s.busy 放进依赖数组。
+        // 否则「加载失败 → busy 归零 → effect 再次触发 → 再加载」会无限循环，
+        // 界面永远停在「正在读取…」转圈。加载失败靠 s.error 呈现，用户点「刷新」重试。
+        if (!s.open || s.busy || s.error) return
         if (s.mode === 'restore') {
-          if (s.backups === null) void loadBackups()
+          if (s.scope === 'session') {
+            if (s.sessionBackups === null) void loadSessionBackups()
+          } else if (s.backups === null) void loadBackups()
           return
         }
-        if (s.list === null) void loadList()
+        if (s.scope === 'session') {
+          if (s.sessionList === null) void loadSessions()
+        } else if (s.list === null) {
+          void loadList()
+        }
         // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, [s.open, s.mode, s.list, s.backups, s.busy])
+      }, [s.open, s.mode, s.scope, s.list, s.backups, s.sessionList, s.sessionBackups])
 
       // 所有 hook 已在上面无条件调用完，这里才允许提前返回。
       if (!s.open) return null
@@ -853,19 +979,246 @@ window.__ModuleLoader__.load({
             '重启 DSH 后，恢复的工作才会出现在侧边栏。'))
       }
 
+      // ---- 会话级视图 ---------------------------------------------------
+
+      /** 会话选择页 */
+      function sessionPickBody () {
+        const rows = visibleSessions(s)
+        const allSessions = (s.sessionList && s.sessionList.sessions) || []
+        const allOn = rows.length > 0 && rows.every((x) => s.selectedSessions[x.sessionId])
+        const chosenCount = selectedSessionIds(s).length
+        if (s.busy === 'sessions') {
+          return h('div', { className: 'dswd-empty' }, h('span', { className: 'dswd-spin' }), '正在读取本机会话…')
+        }
+        if (!allSessions.length) {
+          return h('div', { className: 'dswd-empty' }, '本机没有任何会话。')
+        }
+        return h('div', null,
+          h('div', { className: 'dswd-meta', style: { marginBottom: 6 } },
+            h('span', null,
+              `共 ${s.sessionList.total} 个会话，其中 ${s.sessionList.ungrouped} 个未分组` +
+              (s.showGrouped ? '' : '（当前只显示未分组的）'))),
+          rows.length === 0
+            ? h('div', { className: 'dswd-empty' }, '没有未分组的会话。勾选下面的「显示已归组会话」可查看全部。')
+            : h('div', { className: 'dswd-list' },
+              rows.map((x) => h('label', {
+                key: x.sessionId,
+                className: 'dswd-opt',
+                'data-on': s.selectedSessions[x.sessionId] ? '1' : '0'
+              },
+              h('input', {
+                type: 'checkbox',
+                checked: Boolean(s.selectedSessions[x.sessionId]),
+                onChange: () => toggleSession(x.sessionId),
+                'aria-label': '选择会话 ' + (x.title || x.sessionId),
+                style: { marginTop: 3, flex: '0 0 auto' }
+              }),
+              h('div', { className: 'dswd-opt-main' },
+                h('div', { className: 'dswd-opt-name' }, x.title || '(空会话 / 无内容)'),
+                h('div', { className: 'dswd-opt-path', title: x.cwd }, x.cwd || '(无工作目录记录)'),
+                h('div', { className: 'dswd-meta' },
+                  h('span', { className: 'dswd-mono' }, x.sessionId.slice(0, 22) + '…'),
+                  h('span', null, formatBytes(x.bytes)),
+                  x.ungrouped
+                    ? h('span', { className: 'dswd-tag dswd-tag-warn' }, '未分组')
+                    : h('span', { className: 'dswd-tag' }, x.workspaceTitle || '已归组'),
+                  x.live ? h('span', { className: 'dswd-tag dswd-tag-warn' }, '打开中') : null,
+                  x.archived ? h('span', { className: 'dswd-tag' }, '已归档') : null,
+                  x.extraFiles ? h('span', { className: 'dswd-tag dswd-tag-warn' }, `${x.extraFiles} 个额外文件`) : null
+                )
+              )))
+            ),
+          h('div', { className: 'dswd-sec', style: { marginTop: 10, marginBottom: 0 } },
+            h('div', { className: 'dswd-meta' },
+              h('button', {
+                type: 'button', className: 'dswd-btn',
+                style: { padding: '2px 10px', fontSize: 11.5 },
+                disabled: busy || rows.length === 0,
+                onClick: () => selectAllSessions(!allOn)
+              }, allOn ? '全不选' : '全选'),
+              h('span', { style: { alignSelf: 'center' } },
+                chosenCount ? `已选 ${chosenCount} 个` : `显示 ${rows.length} 个`),
+              h('button', {
+                type: 'button', className: 'dswd-btn',
+                style: { padding: '2px 8px', fontSize: 11 },
+                onClick: loadSessions, disabled: busy
+              }, '刷新'),
+              h('label', { style: { cursor: 'pointer', alignSelf: 'center' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: s.showGrouped,
+                  onChange: (e) => setState({ showGrouped: e.target.checked, selectedSessions: {} })
+                }),
+                ' 显示已归组会话')))
+        )
+      }
+
+      /** 会话删除确认页 */
+      function sessionConfirmBody () {
+        const ids = selectedSessionIds(s)
+        const all = (s.sessionList && s.sessionList.sessions) || []
+        const picked = all.filter((x) => ids.includes(x.sessionId))
+        const totalBytes = picked.reduce((n, x) => n + x.bytes, 0)
+        return h('div', null,
+          h('div', { className: 'dswd-sec' },
+            h('dl', { className: 'dswd-kv' },
+              h('dt', null, '选中'),
+              h('dd', null, `${picked.length} 个会话`),
+              h('dt', null, '合计'),
+              h('dd', null, formatBytes(totalBytes)))),
+          h('div', { className: 'dswd-sec' },
+            h('p', { className: 'dswd-lb' }, '即将永久删除'),
+            h('div', { className: 'dswd-mono', style: { fontSize: 12 } },
+              picked.map((x) => h('div', { key: x.sessionId, style: { marginBottom: 4 } },
+                h('div', null, `💬 ${x.title || '(空会话)'}`),
+                h('div', { style: { paddingLeft: 14, opacity: 0.75 } }, x.sessionId),
+                x.ungrouped ? null : h('div', { style: { paddingLeft: 14, opacity: 0.75 } }, `归属：${x.workspaceTitle}`)
+              )))),
+          picked.some((x) => x.ungrouped)
+            ? h('div', { className: 'dswd-sec' },
+              h('div', { className: 'dswd-note dswd-note-info' },
+                '其中包含未分组会话：它们不属于任何工作区，删除后只影响对话本身，不动任何文件夹。'))
+            : null,
+          picked.some((x) => x.extraFiles)
+            ? h('div', { className: 'dswd-sec' }, h(Warning, null,
+              '有些会话目录里除了日志还有额外文件，会一起删（备份里都有）。'))
+            : null,
+          picked.some((x) => x.live)
+            ? h('div', { className: 'dswd-sec' }, h(Warning, null,
+              '有会话当前是打开的；删完请重启 DSH。'))
+            : null,
+          h('div', { className: 'dswd-sec', style: { marginBottom: 0 } },
+            h('p', { className: 'dswd-lb' }, `确认删除：输入「${picked.length === 1 ? (picked[0].title || '删除').trim().slice(0, 12) : '删除'}」`),
+            h('input', {
+              className: 'dswd-in',
+              value: s.typed,
+              placeholder: picked.length === 1 ? (picked[0].title || '删除') : '删除',
+              autoFocus: true,
+              disabled: busy,
+              onChange: (e) => setState({ typed: e.target.value })
+            }),
+            h('div', { className: 'dswd-note dswd-note-info', style: { marginTop: 8 } },
+              '每个会话删除前都会单独备份，可在「恢复 → 会话」里找回。'))
+        )
+      }
+
+      /** 会话删除结果页 */
+      function sessionDoneBody () {
+        const r = s.sessionResult || {}
+        const results = r.results || []
+        return h('div', null,
+          h('p', { className: r.ok ? 'dswd-ok' : 'dswd-err' },
+            `共 ${r.total || 0} 个：成功 ${r.deleted || 0}，失败 ${r.failed || 0}${r.missing ? `，不存在 ${r.missing}` : ''}。`),
+          results.length
+            ? h('div', { className: 'dswd-sec' },
+              h('div', { className: 'dswd-mono', style: { fontSize: 12 } },
+                results.map((x) => h('div', { key: x.sessionId, style: { marginBottom: 3 } },
+                  `${x.ok ? '✓' : '✕'} ${x.title || x.sessionId}`,
+                  x.ok ? '' : ` — ${x.error}`))))
+            : null,
+          h('div', { className: 'dswd-note dswd-note-info' },
+            `备份 ${(r.backups || []).length} 份，位置在 ${((s.sessionBackups && s.sessionBackups.backups && '') || '')}~/.dsh/storages/work-deleter/`),
+          h('div', { className: 'dswd-note dswd-note-info' }, '重启 DSH 后侧边栏才会更新。'))
+      }
+
+      /** 会话备份选择页（恢复用） */
+      function sessionRestorePickBody () {
+        const backups = (s.sessionBackups && s.sessionBackups.backups) || []
+        const chosenB = selectedSessionBackupIds(s)
+        if (s.busy === 'sbackups') {
+          return h('div', { className: 'dswd-empty' }, h('span', { className: 'dswd-spin' }), '正在读取会话备份…')
+        }
+        if (!backups.length) {
+          return h('div', null,
+            h('div', { className: 'dswd-empty' }, '还没有任何会话级备份。用「删除 → 会话」删掉会话时会自动生成。'))
+        }
+        const usable = backups.filter((b) => !b.problem)
+        const allOn = usable.length > 0 && usable.every((b) => s.selectedSessionBackups[b.id])
+        return h('div', null,
+          h('div', { className: 'dswd-list' },
+            backups.map((b) => h('label', {
+              key: b.id,
+              className: 'dswd-opt',
+              'data-on': s.selectedSessionBackups[b.id] ? '1' : '0',
+              style: b.problem ? { opacity: 0.55 } : undefined
+            },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(s.selectedSessionBackups[b.id]),
+              disabled: Boolean(b.problem),
+              onChange: () => setState((prev) => {
+                const next = { ...prev.selectedSessionBackups }
+                if (next[b.id]) delete next[b.id]
+                else next[b.id] = true
+                return { selectedSessionBackups: next }
+              }),
+              'aria-label': '选择会话备份 ' + b.id,
+              style: { marginTop: 3, flex: '0 0 auto' }
+            }),
+            h('div', { className: 'dswd-opt-main' },
+              h('div', { className: 'dswd-opt-name' }, b.title || '(空会话)'),
+              h('div', { className: 'dswd-opt-path', title: b.cwd }, b.cwd || '(无工作目录记录)'),
+              h('div', { className: 'dswd-meta' },
+                h('span', null, formatWhen(b.createdAt || b.id)),
+                h('span', null, `${b.files} 个文件`),
+                b.problem ? h('span', { className: 'dswd-tag dswd-tag-err' }, b.problem) : null
+              )
+            )))
+          ),
+          h('div', { className: 'dswd-sec', style: { marginTop: 10, marginBottom: 0 } },
+            h('div', { className: 'dswd-meta' },
+              h('button', {
+                type: 'button', className: 'dswd-btn',
+                style: { padding: '2px 10px', fontSize: 11.5 },
+                disabled: busy || usable.length === 0,
+                onClick: () => setState((prev) => {
+                  const next = {}
+                  if (!allOn) for (const b of usable) next[b.id] = true
+                  return { selectedSessionBackups: next }
+                })
+              }, allOn ? '全不选' : '全选'),
+              h('span', { style: { alignSelf: 'center' } },
+                chosenB.length ? `已选 ${chosenB.length} / ${usable.length}` : `共 ${backups.length} 个备份`),
+              h('button', {
+                type: 'button', className: 'dswd-btn',
+                style: { padding: '2px 8px', fontSize: 11 },
+                onClick: loadSessionBackups, disabled: busy
+              }, '刷新'),
+              h('label', { style: { cursor: 'pointer', alignSelf: 'center' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: s.merge,
+                  onChange: (e) => setState({ merge: e.target.checked })
+                }),
+                ' 覆盖已存在的会话')))
+        )
+      }
+
       let body
-      if (s.mode === 'restore') {
+      if (s.mode === 'restore' && s.scope === 'session') {
+        // 会话恢复：选备份 → 直接执行（没有中间核对页，因为不是破坏性操作）
+        body = s.step === 'done' ? restoreDoneBody() : sessionRestorePickBody()
+      } else if (s.mode === 'restore') {
         body = s.step === 'pick' ? restorePickBody() : s.step === 'confirm' ? restoreConfirmBody() : restoreDoneBody()
+      } else if (s.scope === 'session') {
+        // 会话删除：选 → 核对 → 结果
+        body = s.step === 'done' ? sessionDoneBody()
+          : s.step === 'confirm' ? sessionConfirmBody()
+            : sessionPickBody()
       } else if (s.step === 'pick') {
         const rows = visibleRows(s)
         const allOn = rows.length > 0 && rows.every((w) => s.selected[w.id])
         const someOn = rows.some((w) => s.selected[w.id])
+        const totalCount = ((s.list && s.list.workspaces) || []).length
         body = h('div', null,
           s.busy === 'list'
             ? h('div', { className: 'dswd-empty' }, h('span', { className: 'dswd-spin' }), '正在读取本机工作并统计体积…')
             : rows.length === 0
               ? h('div', { className: 'dswd-empty' }, '没有可删除的工作。')
-              : h('div', { className: 'dswd-list' },
+              : h('div', null,
+                h('div', { className: 'dswd-meta', style: { marginBottom: 6 } },
+                  h('span', null, `共 ${totalCount} 个工作区${rows.length !== totalCount ? `，显示 ${rows.length} 个（勾选「显示空壳登记」可看全部）` : ''}`)),
+                h('div', { className: 'dswd-list' },
                 rows.map((w) => h('label', {
                   key: w.id,
                   className: 'dswd-opt',
@@ -891,7 +1244,7 @@ window.__ModuleLoader__.load({
                     w.liveSessions ? h('span', { className: 'dswd-tag dswd-tag-warn' }, '有会话打开中') : null,
                     w.activeSchedules ? h('span', { className: 'dswd-tag dswd-tag-err' }, `${w.activeSchedules} 个活动定时任务`) : null
                   ))
-                ))),
+                )))),
           h('div', { className: 'dswd-sec', style: { marginTop: 10, marginBottom: 0 } },
             h('div', { className: 'dswd-meta' },
               h('button', {
@@ -1011,7 +1364,26 @@ window.__ModuleLoader__.load({
       }
 
       const foot = []
-      if (s.mode === 'restore') {
+      if (s.mode === 'restore' && s.scope === 'session') {
+        const chosenB = selectedSessionBackupIds(s)
+        if (s.step === 'done') {
+          foot.push(h('span', { key: 'h', className: 'dswd-hint' }, '完成'))
+          foot.push(h('button', {
+            key: 'a', type: 'button', className: 'dswd-btn',
+            onClick: () => setState({ step: 'pick', restoreResult: null, selectedSessionBackups: {}, error: '' })
+          }, '再恢复一批'))
+          foot.push(h('button', { key: 'x', type: 'button', className: 'dswd-btn dswd-danger', onClick: onClose }, '完成'))
+        } else {
+          foot.push(h('span', { key: 'h', className: 'dswd-hint' },
+            chosenB.length ? `已选 ${chosenB.length} 个会话备份` : '勾选要恢复的会话备份，可多选'))
+          foot.push(h('button', { key: 'c', type: 'button', className: 'dswd-btn', onClick: onClose }, '关闭'))
+          foot.push(h('button', {
+            key: 'r', type: 'button', className: 'dswd-btn dswd-danger',
+            disabled: busy || chosenB.length === 0,
+            onClick: runRestoreSessionBackups
+          }, busy === 'restoreSessions' ? '恢复中…' : (chosenB.length > 1 ? `恢复 ${chosenB.length} 个` : '开始恢复')))
+        }
+      } else if (s.mode === 'restore') {
         const rplans = s.restorePlans || []
         const okPlans = rplans.filter((p) => p.canRestore && !p.error)
         const okTyped = rplans.length ? s.typed.trim() === needRestoreTyped.trim() : false
@@ -1054,6 +1426,45 @@ window.__ModuleLoader__.load({
           }, '再恢复一批'))
           foot.push(h('button', { key: 'x', type: 'button', className: 'dswd-btn dswd-danger', onClick: onClose }, '完成'))
         }
+      } else if (s.scope === 'session') {
+        const ids = selectedSessionIds(s)
+        const all = (s.sessionList && s.sessionList.sessions) || []
+        const picked = all.filter((x) => ids.includes(x.sessionId))
+        const needS = picked.length === 1 ? (picked[0].title || '删除').trim().slice(0, 12) : '删除'
+        const okTypedS = picked.length > 0 && s.typed.trim() === needS
+        if (s.step === 'done') {
+          foot.push(h('span', { key: 'h', className: 'dswd-hint' }, '完成'))
+          foot.push(h('button', {
+            key: 'a', type: 'button', className: 'dswd-btn',
+            onClick: () => setState({ step: 'pick', sessionResult: null, selectedSessions: {}, typed: '', error: '' })
+          }, '再删一批'))
+          foot.push(h('button', { key: 'x', type: 'button', className: 'dswd-btn dswd-danger', onClick: onClose }, '完成'))
+        } else if (s.step === 'confirm') {
+          foot.push(h('span', { key: 'h', className: 'dswd-hint' }, '第 2 步 / 共 3 步'))
+          foot.push(h('button', {
+            key: 'b', type: 'button', className: 'dswd-btn', disabled: busy,
+            onClick: () => setState({ step: 'pick', typed: '', error: '' })
+          }, '返回'))
+          foot.push(h('span', {
+            key: 'why',
+            style: { fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary,#6b7280)' },
+            'aria-live': 'polite'
+          }, picked.length === 0 ? '' : !okTypedS ? `先输入「${needS}」` : ''))
+          foot.push(h('button', {
+            key: 'd', type: 'button', className: 'dswd-btn dswd-danger',
+            disabled: busy || picked.length === 0 || !okTypedS,
+            onClick: runRemoveSessions
+          }, busy === 'removeSessions' ? '删除中…' : `永久删除 ${picked.length} 个会话`))
+        } else {
+          foot.push(h('span', { key: 'h', className: 'dswd-hint' },
+            ids.length ? `已选 ${ids.length} 个会话` : '勾选要删除的会话，可多选'))
+          foot.push(h('button', { key: 'c', type: 'button', className: 'dswd-btn', onClick: onClose }, '关闭'))
+          foot.push(h('button', {
+            key: 'n', type: 'button', className: 'dswd-btn dswd-danger',
+            disabled: busy || ids.length === 0,
+            onClick: () => setState({ step: 'confirm', typed: '', error: '' })
+          }, '下一步'))
+        }
       } else if (s.step === 'pick') {
         foot.push(h('span', { key: 'h', className: 'dswd-hint' },
           chosen.length ? `已选 ${chosen.length} 个工作` : '勾选要删除的工作，可多选'))
@@ -1095,9 +1506,10 @@ window.__ModuleLoader__.load({
         foot.push(h('button', { key: 'x', type: 'button', className: 'dswd-btn dswd-danger', onClick: onClose }, '完成'))
       }
 
+      const scopeWord = s.scope === 'session' ? '会话' : '工作'
       const title = s.mode === 'restore'
-        ? (s.step === 'pick' ? '恢复工作' : s.step === 'confirm' ? '确认恢复' : '恢复结果')
-        : (s.step === 'pick' ? '删除工作' : s.step === 'confirm' ? '确认删除' : '删除结果')
+        ? (s.step === 'pick' ? `恢复${scopeWord}` : s.step === 'confirm' ? '确认恢复' : '恢复结果')
+        : (s.step === 'pick' ? `删除${scopeWord}` : s.step === 'confirm' ? `确认删除${scopeWord}` : '删除结果')
 
       return h('div', {
         className: 'dswd-mask',
@@ -1109,23 +1521,39 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'dswd-x', onClick: onClose, 'aria-label': '关闭' }, '\u00d7')
         ),
         h('div', { className: 'dswd-body' },
-          h('div', { className: 'dswd-seg', role: 'tablist' },
+          h('div', { className: 'dswd-seg', role: 'tablist', style: { marginRight: 8 } },
             h('button', {
               type: 'button', role: 'tab', className: 'dswd-seg-btn',
               'aria-selected': s.mode === 'delete' ? 'true' : 'false',
               'data-on': s.mode === 'delete' ? '1' : '0',
               disabled: busy,
-              onClick: () => { if (s.mode !== 'delete') switchMode('delete') }
+              onClick: () => { if (s.mode !== 'delete') switchMode('delete', s.scope) }
             }, '删除'),
             h('button', {
               type: 'button', role: 'tab', className: 'dswd-seg-btn',
               'aria-selected': s.mode === 'restore' ? 'true' : 'false',
               'data-on': s.mode === 'restore' ? '1' : '0',
               disabled: busy,
-              onClick: () => { if (s.mode !== 'restore') switchMode('restore') }
+              onClick: () => { if (s.mode !== 'restore') switchMode('restore', s.scope) }
             }, '恢复')),
+          h('div', { className: 'dswd-seg', role: 'tablist' },
+            h('button', {
+              type: 'button', role: 'tab', className: 'dswd-seg-btn',
+              'aria-selected': s.scope === 'workspace' ? 'true' : 'false',
+              'data-on': s.scope === 'workspace' ? '1' : '0',
+              disabled: busy,
+              onClick: () => { if (s.scope !== 'workspace') switchMode(s.mode, 'workspace') }
+            }, '工作'),
+            h('button', {
+              type: 'button', role: 'tab', className: 'dswd-seg-btn',
+              'aria-selected': s.scope === 'session' ? 'true' : 'false',
+              'data-on': s.scope === 'session' ? '1' : '0',
+              disabled: busy,
+              onClick: () => { if (s.scope !== 'session') switchMode(s.mode, 'session') }
+            }, '会话')),
           h('div', { className: 'dswd-steps' },
-            h('span', { 'data-on': s.step === 'pick' ? '1' : '0' }, s.mode === 'restore' ? '① 选备份' : '① 选工作'),
+            h('span', { 'data-on': s.step === 'pick' ? '1' : '0' },
+              s.mode === 'restore' ? '① 选备份' : (s.scope === 'session' ? '① 选会话' : '① 选工作')),
             h('span', null, '›'),
             h('span', { 'data-on': s.step === 'confirm' ? '1' : '0' }, '② 核对'),
             h('span', null, '›'),
@@ -1148,8 +1576,10 @@ window.__ModuleLoader__.load({
           order: 30,
           inject: () => ({
             onClick: () => setState({
-              open: true, step: 'pick', busy: '', error: '',
-              selected: {}, plans: [], typed: '', result: null
+              open: true, mode: 'delete', scope: 'workspace', step: 'pick', busy: '', error: '',
+              selected: {}, plans: [], typed: '', result: null,
+              sessionList: null, selectedSessions: {}, sessionResult: null,
+              sessionBackups: null, selectedSessionBackups: {}
             })
           })
         }, DeleteButton))

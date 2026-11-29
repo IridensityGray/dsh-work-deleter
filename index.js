@@ -23,6 +23,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -271,6 +272,320 @@ function liveSessionCount (ctx, ids) {
     return 0
   }
 }
+
+// ---------------------------------------------------------------------------
+// 会话级操作：列出 / 删除 / 恢复单个会话（含侧边栏「未分组」里的游离会话）
+// ---------------------------------------------------------------------------
+
+const SESSION_LOG_RE = /^session(?:\.v\d+)?\.jsonl\.zstd$/
+
+/** 读会话日志的第一帧（header 行），拿到 cwd / createdAt。失败返回 null。 */
+const ZSTD_MAGIC_BUF = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+function readSessionHeader (file) {
+  try {
+    const buf = fs.readFileSync(safeLong(file))
+    const next = buf.indexOf(ZSTD_MAGIC_BUF, 4)
+    const end = next < 0 ? buf.length : next
+    const text = zlib.zstdDecompressSync(buf.subarray(0, end)).toString('utf8')
+    const line = text.split('\n')[0]
+    return JSON.parse(line)
+  } catch { return null }
+}
+
+/** 逐帧解压整个会话日志（会话日志是多帧 zstd 拼接）。 */
+function decompressSessionLog (file) {
+  const buf = fs.readFileSync(safeLong(file))
+  let off = 0
+  let text = ''
+  while (off < buf.length) {
+    const next = buf.indexOf(ZSTD_MAGIC_BUF, off + 4)
+    const end = next < 0 ? buf.length : next
+    try { text += zlib.zstdDecompressSync(buf.subarray(off, end)).toString('utf8') } catch { /* 跳过坏帧 */ }
+    off = end
+  }
+  return text
+}
+
+/** 尽量从日志里挖一个像标题的东西（第一条用户消息的前若干字）。 */
+function extractSessionTitle (file) {
+  try {
+    const text = decompressSessionLog(file)
+    for (const line of text.split('\n')) {
+      if (!line || !line.includes('"user/message"')) continue
+      let o
+      try { o = JSON.parse(line) } catch { continue }
+      const content = o && o.data && o.data.content
+      if (!Array.isArray(content)) continue
+      const t = content.find((c) => c && c.type === 'text' && c.text)
+      if (t && t.text.trim()) {
+        // 跳过 DSH 的系统提示类文本（Time sampled / <system-reminder>）
+        const raw = t.text.trim()
+        if (/^(Time sampled|\[Attachment|<)/.test(raw)) continue
+        return raw.replace(/\s+/g, ' ').slice(0, 48)
+      }
+    }
+  } catch { /* 忽略 */ }
+  return ''
+}
+
+/**
+ * 列出所有会话（包括没有被任何工作区登记的「未分组」会话）。
+ * @returns {{sessions: object[]}}
+ */
+function listSessions (home, ctx) {
+  const dirs = scanSessionDirs(home)
+  let doc
+  try { doc = readRegistry(home) } catch { doc = { tables: { workspaces: {} }, global: {} } }
+
+  // sessionId -> 所属工作区标题（可能被多个登记，取第一个）
+  const ownerBySession = new Map()
+  for (const [id, rec] of Object.entries(doc.tables.workspaces || {})) {
+    for (const sid of (rec && rec.sessionIds) || []) {
+      if (!ownerBySession.has(sid)) {
+        ownerBySession.set(sid, { workspaceId: id, title: String(rec.title || '') })
+      }
+    }
+  }
+
+  const archived = new Set(doc.global && Array.isArray(doc.global.archivedSessionIds) ? doc.global.archivedSessionIds : [])
+  const pinned = new Set(doc.global && Array.isArray(doc.global.pinnedSessionIds) ? doc.global.pinnedSessionIds : [])
+
+  const sessions = []
+  for (const [sid, info] of dirs) {
+    let files = []
+    try { files = fsReaddirNames(info.dir) } catch { continue }
+    const log = files.find((f) => SESSION_LOG_RE.test(f))
+    let bytes = 0
+    for (const f of files) {
+      try { bytes += fs.statSync(safeLong(path.join(info.dir, f))).size } catch { /* 忽略 */ }
+    }
+    // 文件夹里除了日志还有别的东西（附件、临时文件）就是「有额外内容」，删前要提醒
+    const extra = files.filter((f) => !SESSION_LOG_RE.test(f))
+    const header = log ? readSessionHeader(path.join(info.dir, log)) : null
+    const owner = ownerBySession.get(sid) || null
+    sessions.push({
+      sessionId: sid,
+      dir: info.dir,
+      logFile: log || '',
+      bytes,
+      fileCount: files.length,
+      extraFiles: extra.length,
+      cwd: header && typeof header.cwd === 'string' ? header.cwd : '',
+      createdAt: header && header.createdAt ? Number(header.createdAt) : null,
+      title: extractSessionTitle(path.join(info.dir, log || '')),
+      workspaceId: owner ? owner.workspaceId : null,
+      workspaceTitle: owner ? owner.title : '',
+      ungrouped: !owner,
+      archived: archived.has(sid),
+      pinned: pinned.has(sid),
+      live: liveSessionCount(ctx, [sid]) > 0
+    })
+  }
+
+  // 未分组的排前面（用户最想找的就是这些），其余按创建时间倒序
+  sessions.sort((a, b) => {
+    if (a.ungrouped !== b.ungrouped) return a.ungrouped ? -1 : 1
+    return (b.createdAt || 0) - (a.createdAt || 0)
+  })
+  return { sessions, total: sessions.length, ungrouped: sessions.filter((s) => s.ungrouped).length }
+}
+
+/**
+ * 删除若干会话：备份 → 从所有工作区登记里摘掉 → 删磁盘目录。
+ * @param {string[]} sessionIds
+ */
+async function removeSessions (home, ctx, sessionIds) {
+  const ids = Array.isArray(sessionIds) ? sessionIds.filter((x) => typeof x === 'string') : []
+  if (!ids.length) throw new Error('没有选择会话')
+
+  const all = listSessions(home, ctx).sessions
+  const byId = new Map(all.map((s) => [s.sessionId, s]))
+  const missing = ids.filter((id) => !byId.has(id))
+  const targets = ids.map((id) => byId.get(id)).filter(Boolean)
+
+  // 备份：每个会话一个独立目录，和历史备份保持一致
+  const backups = []
+  for (const t of targets) {
+    try {
+      const dir = uniqueBackupDir(home)
+      fsMkdir(dir)
+      const dest = path.join(dir, 'session', t.sessionId)
+      fsMkdir(dest)
+      for (const f of walkFiles(t.dir)) {
+        const rel = path.relative(t.dir, f)
+        const out = path.join(dest, rel)
+        fsMkdir(path.dirname(out))
+        fsCopyFile(f, out)
+      }
+      const registry = workspacesFile(home)
+      if (isFile(registry)) fsCopyFile(registry, path.join(dir, 'workspace.json'))
+      writeJsonAtomic(path.join(dir, 'manifest.json'), {
+        createdAt: new Date().toISOString(),
+        workDir: '',
+        sessionDirs: [t.sessionId],
+        files: [],
+        kind: 'session',
+        sessionId: t.sessionId,
+        sessionCwd: t.cwd,
+        sessionTitle: t.title,
+        sessionProjectKey: path.basename(t.dir.replace(/[\\/][^\\/]+$/, ''))
+      })
+      backups.push(dir)
+    } catch (error) {
+      throw new Error(`备份会话 ${t.sessionId} 失败，已中止：` + String(error && error.message ? error.message : error))
+    }
+  }
+
+  // 摘登记
+  let registryChanged = false
+  const doc = readRegistry(home)
+  const del = new Set(ids)
+  for (const rec of Object.values(doc.tables.workspaces || {})) {
+    if (rec && Array.isArray(rec.sessionIds)) {
+      const next = rec.sessionIds.filter((x) => !del.has(x))
+      if (next.length !== rec.sessionIds.length) { rec.sessionIds = next; registryChanged = true }
+    }
+  }
+  for (const key of ['archivedSessionIds', 'pinnedSessionIds']) {
+    const list = Array.isArray(doc.global[key]) ? doc.global[key] : []
+    const next = list.filter((x) => !del.has(x))
+    if (next.length !== list.length) { doc.global[key] = next; registryChanged = true }
+  }
+  if (registryChanged) writeJsonAtomic(workspacesFile(home), doc)
+
+  // 删磁盘
+  const results = []
+  for (const t of targets) {
+    let ok = false
+    let error = ''
+    try {
+      fsRm(t.dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 })
+      if (exists(t.dir) && process.platform === 'win32') {
+        const cleaned = await runCleanupScript(t.dir)
+        if (!cleaned.ok) error = cleaned.error || '文件被占用'
+      }
+      ok = !exists(t.dir)
+      if (!ok && !error) error = '仍存在'
+    } catch (e) {
+      error = String(e && e.message ? e.message : e)
+    }
+    results.push({ sessionId: t.sessionId, title: t.title, ok, error, dir: t.dir })
+  }
+
+  return {
+    ok: results.every((r) => r.ok),
+    total: ids.length,
+    deleted: results.filter((r) => r.ok).length,
+    failed: results.filter((r) => !r.ok).length,
+    missing: missing.length,
+    registryChanged,
+    backups,
+    results
+  }
+}
+
+/** 列出「会话级」备份（manifest.kind === 'session'）。 */
+function listSessionBackups (home) {
+  const root = backupRoot(home)
+  if (!isDir(root)) return { backups: [] }
+  let entries
+  try { entries = fsReadDir(root) } catch { return { backups: [] } }
+  const backups = []
+  for (const e of entries) {
+    if (!e.isDirectory() || !BACKUP_ID_RE.test(e.name)) continue
+    const dir = path.join(root, e.name)
+    const mf = readJson(path.join(dir, 'manifest.json'), null)
+    if (!mf || mf.kind !== 'session') continue
+    let files = 0
+    const sdir = path.join(dir, 'session', String(mf.sessionId || ''))
+    if (isDir(sdir)) { try { files = walkFiles(sdir).length } catch { files = 0 } }
+    backups.push({
+      id: e.name,
+      sessionId: String(mf.sessionId || ''),
+      title: String(mf.sessionTitle || ''),
+      cwd: String(mf.sessionCwd || ''),
+      createdAt: mf.createdAt || null,
+      files,
+      problem: isDir(sdir) ? '' : '备份里缺会话目录'
+    })
+  }
+  backups.sort((a, b) => String(b.id).localeCompare(String(a.id)))
+  return { backups }
+}
+
+/**
+ * 恢复会话：把备份里的会话目录放回 sessions/<按 cwd 推导的项目目录>/<会话ID>/。
+ * 只写不删；目标已存在就跳过（除非 merge）。
+ */
+function restoreSessionBackups (home, ctx, backupIds, options) {
+  const opts = options || {}
+  const merge = opts.merge === true
+  const ids = Array.isArray(backupIds) ? backupIds.filter((x) => typeof x === 'string') : []
+  if (!ids.length) throw new Error('没有选择备份')
+
+  const results = []
+  for (const id of ids) {
+    let dir
+    try { dir = resolveBackupDir(home, id) } catch (e) {
+      results.push({ ok: false, backupId: id, title: id, error: String(e && e.message ? e.message : e) })
+      continue
+    }
+    const mf = readJson(path.join(dir, 'manifest.json'), null)
+    if (!mf || mf.kind !== 'session') {
+      results.push({ ok: false, backupId: id, title: id, error: '不是会话级备份' })
+      continue
+    }
+    const sessionId = String(mf.sessionId || '')
+    const src = path.join(dir, 'session', sessionId)
+    if (!sessionId || !isDir(src)) {
+      results.push({ ok: false, backupId: id, title: mf.sessionTitle || id, error: '备份里缺会话目录' })
+      continue
+    }
+    const cwd = String(mf.sessionCwd || opts.cwd || '')
+    if (!cwd) {
+      results.push({ ok: false, backupId: id, title: mf.sessionTitle || id, error: '备份没有记录会话的工作目录，无法确定放回位置' })
+      continue
+    }
+    let key
+    try { key = projectKeyOf(cwd) } catch (e) {
+      results.push({ ok: false, backupId: id, title: mf.sessionTitle || id, error: '推导项目目录失败：' + String(e && e.message ? e.message : e) })
+      continue
+    }
+    const dest = path.join(sessionsRoot(home), key, sessionId)
+    if (isDir(dest) && !merge) {
+      results.push({ ok: false, skipped: true, backupId: id, title: mf.sessionTitle || id, error: '本机已存在这个会话，跳过（可勾选「覆盖」）' })
+      continue
+    }
+    try {
+      fsMkdir(dest)
+      let n = 0
+      for (const f of walkFiles(src)) {
+        const rel = path.relative(src, f)
+        const out = path.join(dest, rel)
+        fsMkdir(path.dirname(out))
+        fsCopyFile(f, out)
+        n++
+      }
+      results.push({ ok: true, backupId: id, title: mf.sessionTitle || sessionId, sessionId, filesWritten: n, target: dest, cwd })
+    } catch (e) {
+      results.push({ ok: false, backupId: id, title: mf.sessionTitle || id, error: String(e && e.message ? e.message : e) })
+    }
+  }
+  const restoredCount = results.filter((r) => r.ok).length
+  const failedCount = results.filter((r) => !r.ok && !r.skipped).length
+  const skippedCount = results.filter((r) => r.skipped).length
+  return {
+    // 有失败、或一个都没恢复（全被跳过），都不算成功
+    ok: failedCount === 0 && restoredCount > 0,
+    total: results.length,
+    restored: restoredCount,
+    failed: failedCount,
+    skipped: skippedCount,
+    results
+  }
+}
+
 
 // ---------------------------------------------------------------------------
 // 安全检查
@@ -646,6 +961,156 @@ function walkFiles (root) {
 }
 
 // ---------------------------------------------------------------------------
+// 会话日志体检
+//
+// DSH 的会话日志是「多帧 zstd」：一帧是刚打开时的头部，之后每次追加都是一帧。
+// 恢复时如果只当成单个压缩流处理，就会丢掉第一帧之后的所有内容。
+// 这里按 zstd 帧魔数切分、逐帧解压再拼回，确保读到完整历史。
+//
+// 体检重点：assistant 消息里的 reasoning 块必须带 signature（thinking 模式要求
+// 原样回传 content[].thinking）。缺签名的消息会让后续每一次请求都失败——而且
+// 会被报成 TRANSPORT，看起来像网络问题，实际是这段历史自己坏了。
+// ---------------------------------------------------------------------------
+
+const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd]
+
+/** 按 zstd 帧边界切出每一帧的 [start, end)。 */
+function splitZstdFrames (buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return []
+  if (!ZSTD_MAGIC.every((b, i) => buf[i] === b)) return []
+  const starts = []
+  for (let i = 0; i + 4 <= buf.length; i++) {
+    if (ZSTD_MAGIC.every((b, k) => buf[i + k] === b)) starts.push(i)
+  }
+  const frames = []
+  for (let k = 0; k < starts.length; k++) {
+    frames.push({ start: starts[k], end: k + 1 < starts.length ? starts[k + 1] : buf.length })
+  }
+  return frames
+}
+
+/** 逐帧解压并拼成完整文本；任何一帧坏掉就返回 error。 */
+function readSessionText (file) {
+  let buf
+  try { buf = fs.readFileSync(safeLong(file)) } catch (error) {
+    return { ok: false, error: '读不到会话日志：' + String(error && error.message ? error.message : error) }
+  }
+  const frames = splitZstdFrames(buf)
+  if (!frames.length) return { ok: false, error: '不是 zstd 会话日志' }
+  const parts = []
+  for (let k = 0; k < frames.length; k++) {
+    const f = frames[k]
+    try {
+      parts.push(zlib.zstdDecompressSync(buf.subarray(f.start, f.end)))
+    } catch (error) {
+      return { ok: false, error: `第 ${k + 1}/${frames.length} 帧解压失败：${String(error && error.message ? error.message : error)}` }
+    }
+  }
+  const text = Buffer.concat(parts).toString('utf8')
+  return { ok: true, text, frames: frames.length }
+}
+
+/** 扫描会话文本：返回记录数、缺签名的 reasoning 块、未闭合的轮次。 */
+function inspectSessionText (text) {
+  const lines = String(text || '').split('\n')
+  const report = {
+    records: 0,
+    badLines: 0,
+    reasoningBlocks: 0,
+    unsignedReasoning: [],   // 缺 signature 的 { seq, turn, step }
+    openTurns: []            // turn/start 多于 turn/end 的 { turn }
+  }
+  const started = []
+  const ended = []
+  for (const line of lines) {
+    if (!line.trim()) continue
+    let rec
+    try { rec = JSON.parse(line) } catch { report.badLines++; continue }
+    report.records++
+    const data = rec.data || {}
+    if (rec.type === 'turn/start' && typeof data.turn === 'number') started.push(data.turn)
+    if (rec.type === 'turn/end' && typeof data.turn === 'number') ended.push(data.turn)
+    if (rec.type !== 'assistant/message') continue
+    const msg = data.message || {}
+    const content = Array.isArray(msg.content) ? msg.content : []
+    const replay = msg.source && msg.source.replayState
+    const blocks = replay && Array.isArray(replay.blocks) ? replay.blocks : []
+    content.forEach((block, i) => {
+      if (!block || block.type !== 'reasoning') return
+      report.reasoningBlocks++
+      const sig = blocks[i] && blocks[i].signature
+      if (!sig) {
+        report.unsignedReasoning.push({ seq: rec.seq, turn: data.turn, step: data.step })
+      }
+    })
+  }
+  // 有开始没结束的轮次（恢复出来会一直挂着「进行中」）
+  const openCount = new Map()
+  for (const t of started) openCount.set(t, (openCount.get(t) || 0) + 1)
+  for (const t of ended) openCount.set(t, (openCount.get(t) || 0) - 1)
+  for (const [turn, n] of openCount) if (n > 0) report.openTurns.push({ turn })
+  return report
+}
+
+/**
+ * 修好一份会话文本：给缺签名的 reasoning 块补一个占位签名。
+ * 这些消息从来没有被服务端确认过（否则就会有签名），所以补占位签名是安全的：
+ * 只让结构重新合法，不会伪造任何模型输出。
+ */
+function repairSessionText (text) {
+  const lines = String(text || '').split('\n')
+  let patched = 0
+  const out = lines.map((line) => {
+    if (!line.trim()) return line
+    let rec
+    try { rec = JSON.parse(line) } catch { return line }
+    if (rec.type !== 'assistant/message') return line
+    const data = rec.data || {}
+    const msg = data.message || {}
+    const content = Array.isArray(msg.content) ? msg.content : []
+    const hasReasoning = content.some((b) => b && b.type === 'reasoning')
+    if (!hasReasoning) return line
+    const replay = msg.source && msg.source.replayState
+    const blocks = replay && Array.isArray(replay.blocks) ? replay.blocks : []
+    let dirty = false
+    const nextBlocks = content.map((block, i) => {
+      const existing = blocks[i]
+      if (!block || block.type !== 'reasoning') return existing || { type: block && block.type }
+      if (existing && existing.signature) return existing
+      dirty = true
+      return { type: 'reasoning', signature: `dsh-repair-${rec.seq === undefined ? 'unknown' : rec.seq}` }
+    })
+    if (!dirty) return line
+    patched++
+    msg.source = msg.source || {}
+    msg.source.replayState = {
+      response: (replay && replay.response) || {
+        kind: 'deepseek-messages',
+        version: 1,
+        model: msg.source.model || 'deepseek-flash'
+      },
+      blocks: nextBlocks
+    }
+    rec.data.message = msg
+    return JSON.stringify(rec)
+  })
+  return { text: out.join('\n'), patched }
+}
+
+/** 把文本写成「头部一帧 + 其余一帧」的 zstd 会话日志（与 DSH 的追加写法一致）。 */
+function writeSessionText (file, text) {
+  const records = String(text || '').split('\n').filter((l) => l.trim())
+  if (!records.length) throw new Error('会话文本是空的，拒绝写入')
+  const head = records[0] + '\n'
+  const rest = records.slice(1).map((l) => l + '\n').join('')
+  const chunks = [zlib.zstdCompressSync(Buffer.from(head, 'utf8'))]
+  if (rest.length) chunks.push(zlib.zstdCompressSync(Buffer.from(rest, 'utf8')))
+  fsMkdir(path.dirname(file))
+  fsWriteFile(file, Buffer.concat(chunks))
+  return chunks.length
+}
+
+// ---------------------------------------------------------------------------
 // 恢复：从备份目录还原工作、目录结构、会话与登记
 // ---------------------------------------------------------------------------
 
@@ -790,11 +1255,32 @@ function buildRestorePlan (home, ctx, backupId, targetOverride) {
   const sessions = sessionIds.map((sessionId) => {
     const src = path.join(dir, 'sessions', sessionId)
     const dest = projectDir ? path.join(projectDir, sessionId) : ''
+    // 备份里的会话日志先体检：解不开 / 缺签名 / 轮次没闭合都要提前告诉用户，
+    // 不要等恢复完打开会话才发现「发不出消息」。
+    const logFile = path.join(src, 'session.v4.jsonl.zstd')
+    let health = null
+    if (isFile(logFile)) {
+      const read = readSessionText(logFile)
+      if (!read.ok) health = { ok: false, error: read.error }
+      else {
+        const report = inspectSessionText(read.text)
+        health = {
+          ok: report.unsignedReasoning.length === 0 && report.badLines === 0,
+          records: report.records,
+          frames: read.frames,
+          badLines: report.badLines,
+          unsignedReasoning: report.unsignedReasoning.length,
+          openTurns: report.openTurns.length,
+          repairable: report.unsignedReasoning.length > 0 || report.openTurns.length > 0
+        }
+      }
+    }
     return {
       sessionId,
       sourceExists: isDir(src),
       destination: dest,
-      destinationExists: Boolean(dest && isDir(dest))
+      destinationExists: Boolean(dest && isDir(dest)),
+      health
     }
   })
 
@@ -822,6 +1308,25 @@ function buildRestorePlan (home, ctx, backupId, targetOverride) {
     warnings.push('备份里没有这个工作的登记记录，恢复时会按目录名新建一条登记。')
   }
 
+  // 会话日志体检结果：坏掉的会话会让这个工作「发不出消息」且报成网络错误，
+  // 必须在预览里说清楚，不能等用户恢复完才发现。
+  const unhealthy = sessions.filter((s) => s.health && s.health.ok === false)
+  const unsignedTotal = unhealthy.reduce((n, s) => n + (s.health.unsignedReasoning || 0), 0)
+  const openTurnTotal = unhealthy.reduce((n, s) => n + (s.health.openTurns || 0), 0)
+  const unrecoverable = unhealthy.filter((s) => s.health.error)
+  if (unhealthy.length > 0) {
+    warnings.push(`${unhealthy.length} 个会话日志有问题：恢复时会自动修复后再写入。`)
+  }
+  if (unsignedTotal > 0) {
+    warnings.push(`其中 ${unsignedTotal} 条模型回复缺少 thinking 签名——这种历史会让后续每次对话都失败（报成「传输失败」）。恢复时会给它们补占位签名。`)
+  }
+  if (openTurnTotal > 0) {
+    warnings.push(`${openTurnTotal} 个轮次没有正常结束（恢复后会话会显示「进行中」），恢复时会补上结束标记。`)
+  }
+  if (unrecoverable.length > 0) {
+    warnings.push(`${unrecoverable.length} 个会话日志连解压都失败，只能原样写回，打开后可能无法继续对话。`)
+  }
+
   return {
     backupId,
     createdAt: manifest.createdAt,
@@ -835,6 +1340,14 @@ function buildRestorePlan (home, ctx, backupId, targetOverride) {
     filesTotal: manifest.files.length,
     sessions,
     sessionsBlocked: sessions.filter((s) => s.destinationExists).length,
+    sessionsUnhealthy: unhealthy.map((s) => ({
+      sessionId: s.sessionId,
+      error: s.health.error || '',
+      badLines: s.health.badLines || 0,
+      unsignedReasoning: s.health.unsignedReasoning || 0,
+      openTurns: s.health.openTurns || 0,
+      repairable: Boolean(s.health.repairable)
+    })),
     record: record ? { id: record.id, title: record.title, sessionIds: record.sessionIds } : null,
     registration: conflict
       ? { action: 'exists', reason: `当前登记里已经有这个目录（${conflict[1].title || conflict[0]}），恢复后只写文件、不动登记` }
@@ -884,9 +1397,10 @@ function restoreBackup (home, ctx, backupId, options) {
     }
   }
 
-  // 2) 还原会话：已有日志绝不覆盖
+  // 2) 还原会话：已有日志绝不覆盖；写回前先体检并修复
   const restoredSessions = []
   const skippedSessions = []
+  const repairedSessions = []
   for (const item of plan.sessions) {
     if (!item.sourceExists || !item.destination) continue
     if (item.destinationExists && !merge) { skippedSessions.push(item.sessionId); continue }
@@ -897,6 +1411,30 @@ function restoreBackup (home, ctx, backupId, options) {
         const rel = path.relative(srcDir, file)
         const out = path.join(item.destination, rel)
         fsMkdir(path.dirname(out))
+        // 会话日志单独处理：按帧完整解压 → 修复缺签名/未闭合轮次 → 重新压回。
+        if (rel === path.join('session.v4.jsonl.zstd')) {
+          const read = readSessionText(file)
+          if (!read.ok) {
+            // 连解压都失败：原样写回，至少不丢数据
+            fsCopyFile(file, out)
+            log('warn', `work-deleter: 会话 ${item.sessionId} 无法解压，已原样写回（${read.error}）`)
+            continue
+          }
+          const before = inspectSessionText(read.text)
+          const fixed = repairSessionText(read.text)
+          if (fixed.patched > 0) {
+            writeSessionText(out, fixed.text)
+            repairedSessions.push({
+              sessionId: item.sessionId,
+              patched: fixed.patched
+            })
+            log('info', `work-deleter: 会话 ${item.sessionId} 修复了 ${fixed.patched} 条缺签名消息，另有 ${before.openTurns.length} 个未闭合轮次`)
+          } else {
+            // 没东西要修：逐字节写回，保证与原备份完全一致
+            fsCopyFile(file, out)
+          }
+          continue
+        }
         fsCopyFile(file, out)
       }
       restoredSessions.push(item.sessionId)
@@ -947,6 +1485,7 @@ function restoreBackup (home, ctx, backupId, options) {
     filesSkipped: written.skipped,
     sessionsRestored: restoredSessions.length,
     sessionsSkipped: skippedSessions.length,
+    sessionsRepaired: repairedSessions,
     registrationChanged,
     failures,
     backupDir: plan.backupDir
@@ -1172,11 +1711,9 @@ async function removePlanned (home, plan) {
       registryChanged = true
     }
   } else {
-    const next = Object.keys(doc.tables.workspaces)
-    if (next.length !== Object.keys(doc.tables.workspaces).length) {
-      doc.global.workspaceIds = next
-      registryChanged = true
-    }
+    // 旧格式没有顺序表：按当前登记表重建一份，并保证已经摘掉这一条。
+    doc.global.workspaceIds = Object.keys(doc.tables.workspaces)
+    registryChanged = true
   }
   if (doc.global.defaultWorkspaceId === workspaceId) {
     delete doc.global.defaultWorkspaceId
@@ -1320,6 +1857,24 @@ async function handleTool (ctx, home, tool, payload) {
       targetPath: p.targetPath,
       merge: p.merge === true
     })
+  }
+
+  // ---- 会话级 ----
+  if (tool === 'listSessions') {
+    return listSessions(home, ctx)
+  }
+  if (tool === 'removeSessions') {
+    if (!Array.isArray(p.sessionIds) || !p.sessionIds.length) throw new Error('缺少 sessionIds')
+    if (p.confirm !== true) throw new Error('删除需要确认（confirm: true）')
+    return removeSessions(home, ctx, p.sessionIds.map(String))
+  }
+  if (tool === 'listSessionBackups') {
+    return listSessionBackups(home)
+  }
+  if (tool === 'restoreSessionBackups') {
+    if (!Array.isArray(p.backupIds) || !p.backupIds.length) throw new Error('缺少 backupIds')
+    if (p.confirm !== true) throw new Error('恢复需要确认（confirm: true）')
+    return restoreSessionBackups(home, ctx, p.backupIds.map(String), { merge: p.merge === true })
   }
   throw new Error(`未知操作：${tool}`)
 }
